@@ -82,12 +82,12 @@ struct PopupView: View {
     var infoOverride: SystemInfo?
 
     /// 弹框固定宽度；开窗处也按这个数取，两边必须一致。
-    static let width: CGFloat = 334
+    static let width: CGFloat = 420
     private static let pagePad: CGFloat = 12
     private static let rowGap: CGFloat = 6
     private static let sectionGap: CGFloat = 8
 
-    private enum SortKey { case memory, cpu }
+    private enum SortKey { case memory, cpu, disk }
     /// 默认按内存排：卡片是「主要进程」而不是「最忙进程」，
     /// 一个常驻 2 GB 但 CPU 为 0 的应用比一个 0.3% 的后台进程更值得看。
     @State private var sortKey: SortKey = .memory
@@ -100,7 +100,7 @@ struct PopupView: View {
                 .padding(.horizontal, Self.pagePad)
                 .padding(.top, 9)
                 .padding(.bottom, 8)
-            metricRows
+            metricGrid
                 .padding(.horizontal, Self.pagePad)
             powerCard
                 .padding(.horizontal, Self.pagePad)
@@ -133,9 +133,9 @@ struct PopupView: View {
         }
     }
 
-    // MARK: 四行指标
+    // MARK: 四行指标 → 2×2 网格
 
-    private var metricRows: some View {
+    private var metricGrid: some View {
         // `infoOverride` 非 nil 表示这是离屏渲染：温度与内存压力也要固定，
         // 否则出图里会混进本机此刻的传感器读数与真实内存压力。
         let isPreview = infoOverride != nil
@@ -145,35 +145,60 @@ struct PopupView: View {
         let diskUsedGB = max(0, info.diskTotalGB - info.diskFreeGB)
 
         return VStack(spacing: Self.rowGap) {
-            row(.cpu,
-                percent: snapshot.cpu,
-                subtitle: tempLine(temps.cpu, trailing: String(format: "负载 %.2f", info.loadAverage)))
-
-            row(.gpu,
-                percent: snapshot.gpu,
-                subtitle: tempLine(temps.gpu, trailing: info.chip))
-
-            row(.mem,
-                percent: snapshot.memory,
-                // 整数 GB：这一列只有约 108 pt，`12.3/16 GB · 压力 62%` 在 16 GB 机器上会被截成
-                // 「压力 6…」。去掉一位小数省 2 个字符，活动监视器本身也是整数显示。
-                subtitle: String(format: "%.0f/%.0f GB · 压力 %d%%",
-                                 usedGB, info.memoryTotal, pressure))
-
-            row(.disk,
-                percent: info.diskUsedPercent,
-                subtitle: String(format: "已用 %.0f GB / %.0f GB", diskUsedGB, info.diskTotalGB))
+            HStack(spacing: Self.rowGap) {
+                gridCard(.cpu,
+                         percent: snapshot.cpu,
+                         subtitle: tempLine(temps.cpu, trailing: String(format: "负载 %.2f", info.loadAverage)))
+                gridCard(.gpu,
+                         percent: snapshot.gpu,
+                         subtitle: gpuSubtitle(temps.gpu))
+            }
+            HStack(spacing: Self.rowGap) {
+                gridCard(.mem,
+                         percent: snapshot.memory,
+                         // 整数 GB：这一列只有约 108 pt，`12.3/16 GB · 压力 62%` 在 16 GB 机器上会被截成
+                         // 「压力 6…」。去掉一位小数省 2 个字符，活动监视器本身也是整数显示。
+                         subtitle: String(format: "%.0f/%.0f GB · 压力 %d%%",
+                                          usedGB, info.memoryTotal, pressure))
+                gridCard(.disk,
+                         percent: info.diskUsedPercent,
+                         subtitle: diskSubtitle(diskUsedGB))
+            }
         }
     }
 
-    private func row(_ kind: MetricKind, percent: Double?, subtitle: String) -> some View {
-        MetricRow(kind: kind, percent: percent, subtitle: subtitle)
+    /// 磁盘卡副标题：只留容量 `127/228 GB`。读写速率已移除——它与磁盘卡的
+    /// 「存量」语义不搭（流量类指标属于活动监视器），且每秒跳动会干扰读数。
+    private func diskSubtitle(_ usedGB: Double) -> String {
+        return String(format: "%.0f/%.0f GB", usedGB, info.diskTotalGB)
+    }
+
+    private func gridCard(_ kind: MetricKind, percent: Double?, subtitle: String) -> some View {
+        MetricGridCard(kind: kind, percent: percent, subtitle: subtitle)
     }
 
     /// 温度读不到就只留后半句，绝不把缺失写成 0°C。
     private func tempLine(_ t: Double?, trailing: String) -> String {
         guard let t, t > 0 else { return trailing }
         return String(format: "%.0f°C · %@", t, trailing)
+    }
+
+    /// GPU 卡副标题：温度 + 显存占用。M1 芯片型号是静态信息、无监控价值，
+    /// 换成随负载变化的显存（「In use system memory」，与活动监视器同口径）。
+    private func gpuSubtitle(_ t: Double?) -> String {
+        let tempPart: String
+        if let t, t > 0 {
+            tempPart = String(format: "%.0f°C · ", t)
+        } else {
+            tempPart = ""
+        }
+        if let vram = snapshot.gpuVRAM {
+            let gb = vram / 1_073_741_824
+            return tempPart + (gb >= 10 ? String(format: "显存 %.0f GB", gb)
+                                         : String(format: "显存 %.1f GB", gb))
+        }
+        // 显存读不到就退回芯片型号，避免副标题整个空掉。
+        return tempPart.isEmpty ? info.chip : tempPart + info.chip
     }
 
     // MARK: 功率分流
@@ -223,30 +248,26 @@ struct PopupView: View {
         }
     }
 
-    /// 状态一行（左侧圆点 + 文案，右侧余量）+ 策略一行。两行分开，不挤在一句里。
+    /// 一行：左侧圆点 + 状态文案，右侧策略（若有）。策略只在「插电 + 未充电 + 有上限」
+    /// 的 hold / holdBatt 两种状态存在，其余三种状态右侧留空，仍是单行靠左。
+    /// 最长并排（holdBatt 状态 + 带区间策略）约 291pt，功率卡内容宽 376pt，放得下。
+    /// 「余量」已移除：按「铭牌 − 适配器实际」算出的余量，在策略主动让电池放电时
+    /// 会与「借电」现象自相矛盾（有余量却借电），且与流向图信息重复，无独立决策价值。
     private func powerFacts(_ p: PowerSample) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 5) {
-                Circle().fill(batteryTint(p)).frame(width: 5, height: 5)
-                Text(stateLine(p))
-                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                    .foregroundStyle(ThemeColor.ink2)
-                    .lineLimit(1)
-                    .layoutPriority(1)
-                Spacer(minLength: 6)
-                if let head = p.headroomWatts {
-                    Text(String(format: "余量 %.1f W", head))
-                        .font(.system(size: 9.5, design: .monospaced))
-                        .foregroundStyle(ThemeColor.ink3)
-                        .lineLimit(1)
-                        .fixedSize()
-                }
-            }
+        HStack(spacing: 6) {
+            Circle().fill(batteryTint(p)).frame(width: 5, height: 5)
+            Text(stateLine(p))
+                .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                .foregroundStyle(ThemeColor.ink2)
+                .lineLimit(1)
+                .layoutPriority(1)
+            Spacer(minLength: 8)
             if let policy = policyLine(p) {
                 Text(policy)
                     .font(.system(size: 9.5, design: .monospaced))
                     .foregroundStyle(ThemeColor.ink3)
                     .lineLimit(1)
+                    .fixedSize()
             }
         }
     }
@@ -316,6 +337,7 @@ struct PopupView: View {
         switch sortKey {
         case .cpu: return list.sorted { $0.cpuPercent > $1.cpuPercent }
         case .memory: return list.sorted { $0.memoryBytes > $1.memoryBytes }
+        case .disk: return list.sorted { ($0.diskReadBytes + $0.diskWriteBytes) > ($1.diskReadBytes + $1.diskWriteBytes) }
         }
     }
 
@@ -326,7 +348,8 @@ struct PopupView: View {
                 Spacer(minLength: 4)
                 // 列名就是排序开关：点哪列按哪列降序，宽度与下面的数值格一致，
                 // 所以数字始终维持同一条右边缘。
-                sortHeader("内存", .memory, width: 58)
+                sortHeader("磁盘", .disk, width: 60)
+                sortHeader("内存", .memory, width: 56)
                 sortHeader("%CPU", .cpu, width: 40)
             }
             .padding(.bottom, 3)
@@ -361,7 +384,15 @@ struct PopupView: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(key == .memory ? "按内存排序（\(Prefs.shared.memMetric.title)）" : "按\(title)排序")
+        .help(sortHelp(key, title: title))
+    }
+
+    private func sortHelp(_ key: SortKey, title: String) -> String {
+        switch key {
+        case .memory: return "按内存排序（\(Prefs.shared.memMetric.title)）"
+        case .cpu: return "按\(title)排序"
+        case .disk: return "按磁盘读写速率排序"
+        }
     }
 
     private func row(_ p: ProcSample, first: Bool) -> some View {
@@ -386,10 +417,14 @@ struct PopupView: View {
                 // 同一 app 的 helper 已合并成一行；进程数只放在 tooltip，不占列宽。
                 .help(p.processCount > 1 ? "\(p.name)：\(p.processCount) 个进程合计" : p.name)
             Spacer(minLength: 4)
+            Text(diskText(p))
+                .font(.system(size: 9.5, design: .monospaced))
+                .foregroundStyle(ThemeColor.ink3)
+                .frame(width: 60, alignment: .trailing)
             Text(memText(p))
                 .font(.system(size: 9.5, design: .monospaced))
                 .foregroundStyle(ThemeColor.ink3)
-                .frame(width: 58, alignment: .trailing)
+                .frame(width: 56, alignment: .trailing)
             Text(String(format: "%.1f", p.cpuPercent))
                 .font(.system(size: 9.5, weight: .medium, design: .monospaced))
                 // 9.5 pt 上 #C07919 只有 3.3:1，所以这里用 warn-ink 那一档。
@@ -416,6 +451,18 @@ struct PopupView: View {
         return "\(s) \(units[i])"
     }
 
+    /// 磁盘列：读+写合计的速率。列宽 60 pt，放得下 `12.4 MB/s`；
+    /// 读/写都很小时合并成一个值，不单独分读、写两栏。
+    private func diskText(_ p: ProcSample) -> String {
+        let total = p.diskReadBytes + p.diskWriteBytes
+        let kb = max(0, total) / 1024
+        if kb < 999.5 { return String(format: "%.0f KB/s", kb) }
+        let mb = kb / 1024
+        if mb < 9.95 { return String(format: "%.1f MB/s", mb) }
+        if mb < 999.5 { return String(format: "%.0f MB/s", mb) }
+        return String(format: "%.1f GB/s", mb / 1024)
+    }
+
     // MARK: 底部（参考日历应用 式：一条分割线 + 左右两个纯文字按钮）
 
     private var footer: some View {
@@ -434,13 +481,11 @@ struct PopupView: View {
     }
 }
 
-// MARK: - 指标行
+// MARK: - 指标网格卡
 
-/// 一行四栏：22 图标 / 名称+副标题 / 79 电平条 / 56 读数。
-///
-/// 高 42 = 上下各 7 的 padding + 26 的正文块（11.5 标题 + 2.5 间距 + 9 副标题），
-/// 多出来的 2 pt 正好被 1 pt 描边吃掉，所以四行摞起来的节拍是 48。
-private struct MetricRow: View {
+/// 2×2 网格里的一张卡：图标 + 标题 + 读数在上，副标题 + 4 pt 细电平条在下。
+/// 每卡宽 (420 − 24 − 6) / 2 = 195 pt，读数 17 pt 仍是卡内最亮的元素。
+private struct MetricGridCard: View {
     let kind: MetricKind
     let percent: Double?
     let subtitle: String
@@ -470,48 +515,39 @@ private struct MetricRow: View {
     }
 
     var body: some View {
-        HStack(spacing: 9) {
-            // 身份色恒定：跨过阈值时只有数值、尾段与描边变色，图标不动。
-            GlyphView(kind: glyph, size: 22, color: ThemeColor.identity(kind))
-
-            VStack(alignment: .leading, spacing: 2.5) {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .center, spacing: 6) {
+                GlyphView(kind: glyph, size: 20, color: ThemeColor.identity(kind))
                 Text(kind.title)
                     .font(.system(size: 11.5, weight: .semibold))
                     .foregroundStyle(ThemeColor.ink1)
-                // 9 而不是 9.5：磁盘那句「已用 201 GB / 228 GB」在 9.5 上会被截成「228…」，
-                // 而这一列只有约 108 pt 的弹性宽度。可读性靠墨色（ink3 提亮）解决，不靠字号。
-                Text(subtitle)
-                    .font(.system(size: 9, design: .monospaced))
-                    .foregroundStyle(ThemeColor.ink3)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.88)
-                    .allowsTightening(true)
+                Spacer(minLength: 4)
+                HStack(alignment: .firstTextBaseline, spacing: 1.5) {
+                    Text(percent == nil ? "—" : String(format: "%.0f", value))
+                        .font(.system(size: 17, weight: .semibold, design: .monospaced))
+                        .tracking(-0.4)
+                        .foregroundStyle(valueColor)
+                    Text("%")
+                        .font(.system(size: 9, design: .monospaced))
+                        .foregroundStyle(ThemeColor.ink3)
+                }
+                .lineLimit(1)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            LevelBar(percent: value, kind: kind)
-
-            HStack(alignment: .firstTextBaseline, spacing: 1.5) {
-                Text(percent == nil ? "—" : String(format: "%.0f", value))
-                    .font(.system(size: 19, weight: .semibold, design: .monospaced))
-                    .tracking(-0.4)
-                    .foregroundStyle(valueColor)
-                Text("%")
-                    .font(.system(size: 9.5, design: .monospaced))
-                    .foregroundStyle(ThemeColor.ink3)
-            }
-            .frame(width: 56, alignment: .trailing)
-            .lineLimit(1)
+            Text(subtitle)
+                .font(.system(size: 9, design: .monospaced))
+                .foregroundStyle(ThemeColor.ink3)
+                .lineLimit(1)
+                .padding(.top, 3)
+            LevelBar(percent: value, kind: kind, width: 168, height: 4, segments: 24)
+                .padding(.top, 5)
         }
         .padding(.horizontal, 9)
         .padding(.vertical, 7)
-        .frame(height: 42)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(ThemeColor.card))
         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
             .strokeBorder(ThemeColor.hairline, lineWidth: 1))
         .overlay {
-            // 状态描边是「再叠一层 30% / 36% 的色」，不是把 rule 混色：
-            // 动态色在 init 时混会按当时的外观求值，叠层则由环境在绘制时解析。
             if level != .normal {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .strokeBorder(ThemeColor.levelColor(level)
@@ -519,7 +555,6 @@ private struct MetricRow: View {
                                   lineWidth: 1)
             }
         }
-        // 全文唯一的动画：跨阈值时 0.18 s 颜色过渡。数值本身不补间。
         .animation(.easeOut(duration: 0.18), value: level)
     }
 }
@@ -571,9 +606,9 @@ private struct PowerFlowDiagram: View {
     let sample: PowerSample
 
     private enum M {
-        static let width: CGFloat = 290      // 弹框 334 − 页边 24 − 卡片内边 20
-        static let col: CGFloat = 112        // 左列宽 = 节点宽
-        static let rightX: CGFloat = 178     // 右列起点，跨距 66
+        static let width: CGFloat = 376      // 弹框 420 − 页边 24 − 卡片内边 20
+        static let col: CGFloat = 152        // 左列宽 = 节点宽
+        static let rightX: CGFloat = 222     // 右列起点，跨距 70
         static let nodeH: CGFloat = 48
         static let single: CGFloat = 56
         static let stacked: CGFloat = 104

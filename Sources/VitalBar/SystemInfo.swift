@@ -177,22 +177,29 @@ enum MemoryPressure {
     }
 }
 
-/// GPU 占用率：IOAccelerator 的 PerformanceStatistics，Apple Silicon 与 Intel 同一个键。
+/// GPU 占用率 + 显存：IOAccelerator 的 PerformanceStatistics，Apple Silicon 与 Intel 同一个键。
+/// 「In use system memory」是 GPU 当前占用的统一内存（字节），与活动监视器的显存口径一致。
 final class GPUReader {
     private var lastAt = Date.distantPast
-    private var cached: Double?
+    private var cached: (utilization: Double?, vramBytes: Double?) = (nil, nil)
 
     func utilization() -> Double? {
-        if Date().timeIntervalSince(lastAt) < 2 { return cached }
-        lastAt = Date()
-        cached = read()
-        return cached
+        refresh()
+        return cached.utilization
     }
 
-    private func read() -> Double? {
+    func vramBytes() -> Double? {
+        refresh()
+        return cached.vramBytes
+    }
+
+    /// 2 秒一读：占用率与显存来自同一个 IOKit 字典，一次遍历同时拿，避免各读一次。
+    private func refresh() {
+        if Date().timeIntervalSince(lastAt) < 2 { return }
+        lastAt = Date()
         var iter: io_iterator_t = 0
         guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOAccelerator"), &iter) == KERN_SUCCESS
-        else { return nil }
+        else { cached = (nil, nil); return }
         defer { IOObjectRelease(iter) }
         while true {
             let entry = IOIteratorNext(iter)
@@ -201,9 +208,21 @@ final class GPUReader {
             guard let ref = IORegistryEntryCreateCFProperty(entry, "PerformanceStatistics" as CFString,
                                                             kCFAllocatorDefault, 0)?.takeRetainedValue(),
                   let props = ref as? [String: Any] else { continue }
-            if let v = props["Device Utilization %"] as? Int { return Double(v) }
-            if let v = props["Device Utilization %"] as? Double { return v }
+
+            var util: Double? = nil
+            if let v = props["Device Utilization %"] as? Int { util = Double(v) }
+            else if let v = props["Device Utilization %"] as? Double { util = v }
+
+            var vram: Double? = nil
+            if let v = props["In use system memory"] as? UInt64 { vram = Double(v) }
+            else if let v = props["In use system memory"] as? UInt { vram = Double(v) }
+            else if let v = props["In use system memory"] as? Double { vram = v }
+
+            if util != nil || vram != nil {
+                cached = (util, vram)
+                return
+            }
         }
-        return nil
+        cached = (nil, nil)
     }
 }

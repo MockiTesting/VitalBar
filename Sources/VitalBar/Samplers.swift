@@ -19,10 +19,12 @@ final class CPUSampler {
                 host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, $0, &size)
             }
         }
-        guard kr == KERN_SUCCESS else { return 0 }
+        guard kr == KERN_SUCCESS else {
+            Dbg.sampleLog.error("CPU 采样失败：host_statistics 返回 0x\(String(kr, radix: 16))")
+            return 0
+        }
         defer { last = info }
         guard let prev = last else { return 0 }
-
         func delta(_ a: UInt32, _ b: UInt32) -> Double {
             a >= b ? Double(a - b) : Double(UInt32.max - b &+ a)
         }
@@ -58,7 +60,10 @@ final class MemorySampler {
                 host_statistics64(mach_host_self(), HOST_VM_INFO64, $0, &count)
             }
         }
-        guard kr == KERN_SUCCESS, total > 0 else { return 0 }
+        guard kr == KERN_SUCCESS, total > 0 else {
+            Dbg.sampleLog.error("内存采样失败：host_statistics64 返回 0x\(String(kr, radix: 16))")
+            return 0
+        }
         let used = (Double(stats.active_count) + Double(stats.wire_count) + Double(stats.compressor_page_count)) * pageSize
         return min(100, max(0, used / total * 100))
     }
@@ -77,9 +82,15 @@ final class NetSampler {
     private func read() -> (inBytes: UInt64, outBytes: UInt64) {
         var mib: [Int32] = [CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0]
         var len = 0
-        guard sysctl(&mib, 6, nil, &len, nil, 0) == 0, len > 0 else { return (0, 0) }
+        guard sysctl(&mib, 6, nil, &len, nil, 0) == 0, len > 0 else {
+            Dbg.sampleLog.error("网速采样失败：sysctl 查询接口列表长度失败")
+            return (0, 0)
+        }
         var buf = [UInt8](repeating: 0, count: len)
-        guard sysctl(&mib, 6, &buf, &len, nil, 0) == 0 else { return (0, 0) }
+        guard sysctl(&mib, 6, &buf, &len, nil, 0) == 0 else {
+            Dbg.sampleLog.error("网速采样失败：sysctl 读取 NET_RT_IFLIST2 失败")
+            return (0, 0)
+        }
 
         var i = 0
         var inB: UInt64 = 0, outB: UInt64 = 0
@@ -137,6 +148,8 @@ final class DiskSampler {
            let free = v.volumeAvailableCapacityForImportantUsage {
             let t = Double(total), f = Double(free)
             cached = max(0, min(100, (t - f) / t * 100))
+        } else {
+            Dbg.sampleLog.error("磁盘采样失败：resourceValues 读取容量为空（磁盘槽将显示空值）")
         }
         return cached
     }
@@ -168,7 +181,6 @@ final class BatteryMonitor {
             return r
         }
         defer { IOObjectRelease(svc) }
-
         func int(_ key: String) -> Int? {
             guard let v = IORegistryEntryCreateCFProperty(svc, key as CFString, kCFAllocatorDefault, 0)?
                 .takeRetainedValue() else { return nil }
@@ -227,6 +239,10 @@ struct ProcSample {
     ///
     /// v3.4.3 起：同一 `.app` 下的全部进程已合并为一条，本字段是**组内合计**。
     let memoryBytes: Double
+    /// 磁盘读速率（bytes/s），由 `ri_diskio_bytesread` 两次采样的差值 ÷ 时间算出。
+    let diskReadBytes: Double
+    /// 磁盘写速率（bytes/s），同上，取 `ri_diskio_byteswritten`。
+    let diskWriteBytes: Double
     /// 组内进程数；无 `.app` 归属的系统进程为 1。
     var processCount: Int = 1
 }
@@ -245,7 +261,14 @@ struct ProcSample {
 final class ProcessSampler {
     /// `start` 是进程启动时刻（mach ticks），用作 pid 复用的身份校验：
     /// pid 会被系统回收再分配给新进程，只按 pid 缓存路径会把「新进程」认成「旧 app」。
-    private struct Tick { var cpuTicks: UInt64; var start: UInt64; var rss: UInt64; var footprint: UInt64 }
+    private struct Tick {
+        var cpuTicks: UInt64
+        var start: UInt64
+        var rss: UInt64
+        var footprint: UInt64
+        var diskRead: UInt64
+        var diskWrite: UInt64
+    }
     private struct GroupEntry { var start: UInt64; var group: String? }
 
     /// Mach ticks → 纳秒。整个进程生命周期内 timebase 不变，启动时算一次即可。
@@ -298,7 +321,9 @@ final class ProcessSampler {
         return Tick(cpuTicks: info.ri_user_time &+ info.ri_system_time,
                     start: info.ri_proc_start_abstime,
                     rss: info.ri_resident_size,
-                    footprint: info.ri_phys_footprint)
+                    footprint: info.ri_phys_footprint,
+                    diskRead: info.ri_diskio_bytesread,
+                    diskWrite: info.ri_diskio_byteswritten)
     }
 
     /// 进程归属的 app 名（`.../Some App.app/...` → `Some App`）。
@@ -328,9 +353,9 @@ final class ProcessSampler {
         let metric = Prefs.shared.memMetric
         var fresh: [Int32: Tick] = [:]
 
-        // 归组：同一 `.app` 的进程合成一行（内存、CPU 各自求和）；
+        // 归组：同一 `.app` 的进程合成一行（内存、CPU、磁盘读写各自求和）；
         // 没有 `.app` 归属的系统守护进程保持单行。
-        struct Agg { var mem = 0.0; var cpu = 0.0; var count = 0; var repPid: Int32 = 0; var repMem = -1.0 }
+        struct Agg { var mem = 0.0; var cpu = 0.0; var read = 0.0; var write = 0.0; var count = 0; var repPid: Int32 = 0; var repMem = -1.0 }
         var groups: [String: Agg] = [:]
         var out: [ProcSample] = []
 
@@ -340,6 +365,11 @@ final class ProcessSampler {
             guard let prev = last[pid], t.cpuTicks >= prev.cpuTicks, let nm = name(of: pid) else { continue }
             let cpu = Double(t.cpuTicks - prev.cpuTicks) * nsPerTick / 1e9 / dt * 100
             let mem = metric == .rss ? t.rss : t.footprint
+            // 磁盘读写：累计字节差值 ÷ 时间，得到 bytes/s。进程可能只读不写或只写不读。
+            let readRate = t.diskRead >= prev.diskRead
+                ? Double(t.diskRead - prev.diskRead) / dt : 0
+            let writeRate = t.diskWrite >= prev.diskWrite
+                ? Double(t.diskWrite - prev.diskWrite) / dt : 0
             // v3.4.3：不再用 `cpu > 0.05` 过滤。那个过滤是为「按 CPU 取前五」服务的，
             // 但它同时把**空闲的大内存进程**丢掉了（实测单轮丢 159 个 / 986 MB / 26%），
             // 于是「按内存排序」拿到的其实只是「忙进程里的内存前五」——排序口径与数据源口径不一致。
@@ -350,17 +380,21 @@ final class ProcessSampler {
                 var a = groups[app] ?? Agg()
                 a.mem += Double(mem)
                 a.cpu += cpu
+                a.read += readRate
+                a.write += writeRate
                 a.count += 1
                 if Double(mem) > a.repMem { a.repMem = Double(mem); a.repPid = pid }
                 groups[app] = a
             } else {
-                out.append(ProcSample(pid: pid, name: nm, cpuPercent: cpu, memoryBytes: Double(mem)))
+                out.append(ProcSample(pid: pid, name: nm, cpuPercent: cpu, memoryBytes: Double(mem),
+                                      diskReadBytes: readRate, diskWriteBytes: writeRate))
             }
         }
 
         for (app, a) in groups {
             out.append(ProcSample(pid: a.repPid, name: app, cpuPercent: a.cpu,
-                                  memoryBytes: a.mem, processCount: a.count))
+                                  memoryBytes: a.mem, diskReadBytes: a.read, diskWriteBytes: a.write,
+                                  processCount: a.count))
         }
 
         last = fresh

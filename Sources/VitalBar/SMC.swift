@@ -37,10 +37,17 @@ final class SMC {
 
     private init() {
         let svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSMC"))
-        guard svc != 0 else { return }
+        guard svc != 0 else {
+            Dbg.smcLog.error("SMC 服务不可用：未找到 AppleSMC 服务（功率读数将降级为空）")
+            return
+        }
         defer { IOObjectRelease(svc) }
         var c: io_connect_t = 0
-        guard IOServiceOpen(svc, mach_task_self_, 0, &c) == kIOReturnSuccess else { return }
+        let openRet = IOServiceOpen(svc, mach_task_self_, 0, &c)
+        guard openRet == kIOReturnSuccess else {
+            Dbg.smcLog.error("SMC 打开失败：IOServiceOpen 返回 0x\(String(openRet, radix: 16))（功率读数将降级为空）")
+            return
+        }
         conn = c
         available = true
     }
@@ -63,13 +70,21 @@ final class SMC {
         defer { ioLock.unlock() }
         var input = KeyData(); input.key = Self.fourCC(key); input.data8 = 9
         var output = KeyData()
-        guard call(&input, &output) == kIOReturnSuccess else { return nil }
+        let sizeRet = call(&input, &output)
+        guard sizeRet == kIOReturnSuccess else {
+            Dbg.smcLog.error("SMC 读键 \(key, privacy: .public) 尺寸失败：0x\(String(sizeRet, radix: 16))")
+            return nil
+        }
         let size = Int(output.info.dataSize)
         guard size > 0 else { return nil }
         let type = Self.typeStr(output.info.dataType)
         input.info.dataSize = output.info.dataSize
         input.data8 = 5
-        guard call(&input, &output) == kIOReturnSuccess else { return nil }
+        let dataRet = call(&input, &output)
+        guard dataRet == kIOReturnSuccess else {
+            Dbg.smcLog.error("SMC 读键 \(key, privacy: .public) 数据失败：0x\(String(dataRet, radix: 16))")
+            return nil
+        }
         var arr = [UInt8](repeating: 0, count: 32)
         withUnsafeBytes(of: output.bytes) { buf in for i in 0..<min(size, 32) { arr[i] = buf[i] } }
         return (type, Array(arr.prefix(max(size, 4))))
@@ -154,11 +169,6 @@ struct PowerSample {
     static func system(adapter: Double?, battery: Double?) -> Double? {
         guard let a = adapter, let b = battery else { return nil }
         return a - b
-    }
-
-    var headroomWatts: Double? {
-        guard let rated = ratedWatts, let s = systemWatts else { return nil }
-        return rated - s
     }
 
     /// 系统功耗占适配器额定功率的比例。功率分流里的「负载 49%」就是这个：
@@ -253,7 +263,10 @@ final class PowerReader {
         guard now.timeIntervalSince(stateAt) >= 2 else { return }
         stateAt = now
         let svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"))
-        guard svc != 0 else { return }
+        guard svc != 0 else {
+            Dbg.smcLog.error("电池服务不可用：未找到 AppleSmartBattery（可能是台式机或无电池）")
+            return
+        }
         defer { IOObjectRelease(svc) }
         func int(_ key: String) -> Int? {
             guard let ref = IORegistryEntryCreateCFProperty(svc, key as CFString, kCFAllocatorDefault, 0)
@@ -271,6 +284,7 @@ final class PowerReader {
         guard let details = IOPSCopyExternalPowerAdapterDetails()?.takeRetainedValue() as? [String: Any]
         else {
             rated = nil; specProtocol = nil; profileVolts = nil; profileAmps = nil
+            Dbg.smcLog.error("适配器详情读取失败：IOPSCopyExternalPowerAdapterDetails 返回空")
             return
         }
         rated = (details["Watts"] as? NSNumber)?.doubleValue

@@ -216,6 +216,7 @@ enum RenderDump {
         s.cpu = 39
         s.memory = 77
         s.gpu = 0
+        s.gpuVRAM = 2.4 * 1_073_741_824
         s.disk = 87
         s.up = 18 * 1024
         s.down = 482 * 1024
@@ -229,11 +230,16 @@ enum RenderDump {
         // 否则离屏图会和真机对不上——真机上一行浏览器已经是 21 个进程的合计。
         // 名称一律用中性占位：离屏图会进 README，不能暴露开发者本机装了哪些软件。
         s.processes = [
-            ProcSample(pid: 0, name: "Web Browser", cpuPercent: 58.0, memoryBytes: 3_025_100_000, processCount: 21),
-            ProcSample(pid: 0, name: "Work Suite", cpuPercent: 17.5, memoryBytes: 2_478_600_000, processCount: 31),
-            ProcSample(pid: 0, name: "Chat App", cpuPercent: 57.4, memoryBytes: 1_676_000_000, processCount: 47),
-            ProcSample(pid: 0, name: "Device Relay", cpuPercent: 13.7, memoryBytes: 554_800_000, processCount: 14),
-            ProcSample(pid: 0, name: "Video Decoder", cpuPercent: 0.0, memoryBytes: 542_600_000),
+            ProcSample(pid: 0, name: "Web Browser", cpuPercent: 58.0, memoryBytes: 3_025_100_000,
+                       diskReadBytes: 8.1 * 1024 * 1024, diskWriteBytes: 4.3 * 1024 * 1024, processCount: 21),
+            ProcSample(pid: 0, name: "Work Suite", cpuPercent: 17.5, memoryBytes: 2_478_600_000,
+                       diskReadBytes: 620 * 1024, diskWriteBytes: 260 * 1024, processCount: 31),
+            ProcSample(pid: 0, name: "Chat App", cpuPercent: 57.4, memoryBytes: 1_676_000_000,
+                       diskReadBytes: 150 * 1024, diskWriteBytes: 90 * 1024, processCount: 47),
+            ProcSample(pid: 0, name: "Device Relay", cpuPercent: 13.7, memoryBytes: 554_800_000,
+                       diskReadBytes: 30 * 1024, diskWriteBytes: 10 * 1024, processCount: 14),
+            ProcSample(pid: 0, name: "Video Decoder", cpuPercent: 0.0, memoryBytes: 542_600_000,
+                       diskReadBytes: 0, diskWriteBytes: 0),
         ]
         s.power = power
         return s

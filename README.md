@@ -42,9 +42,9 @@ macOS 菜单栏系统监控工具。常驻菜单栏显示 CPU、内存、GPU、�
 
 **面板**
 
-- 四行指标（CPU / GPU / 内存 / 磁盘）：电平条、副标题（温度、负载、已用容量、内存压力）与整数读数；跨过告警阈值时只染数值、电平条尾段与行描边，图标恒为身份色。
-- 功率分流：适配器电压 / 电流、USB-C PD 档位、系统负载、电池充放功率、充电上限策略与余量；数据不可用时退化为文字说明，不伪造数值。
-- 主要进程：按应用合并同一 App 的全部子进程（含 helper），一行显示该应用的内存与 CPU 合计，悬停可见进程数；默认按内存排序。
+- 2×2 指标网格（CPU / GPU / 内存 / 磁盘）：每卡含电平条、副标题（温度、负载、显存、容量、内存压力）与整数读数；跨过告警阈值时只染数值、电平条尾段与行描边，图标恒为身份色。
+- 功率分流：适配器电压 / 电流、USB-C PD 档位、系统负载、电池充放功率与充电上限策略；数据不可用时退化为文字说明，不伪造数值。
+- 主要进程：按应用合并同一 App 的全部子进程（含 helper），一行显示该应用的磁盘读写、内存与 CPU 合计，悬停可见进程数；默认按内存排序，点击表头可切换按磁盘 / 内存 / CPU 排序。
 
 **设置**
 
@@ -95,8 +95,9 @@ build/VitalBar.app/Contents/MacOS/VitalBar --login on
 | CPU 占用 | `proc_pid_rusage(RUSAGE_INFO_V4)` 取进程累计 ticks，Mach timebase 换算后按采样间隔差分 |
 | 内存（系统） | `host_statistics64` 的 active + wire + compressed 占物理内存比例 |
 | 内存（进程） | 同一次 `proc_pid_rusage` 里的 `ri_phys_footprint`（活动监视器口径）或 `ri_resident_size`（rss 口径） |
-| GPU | `IOAccelerator` 的 `PerformanceStatistics` |
+| GPU | `IOAccelerator` 的 `PerformanceStatistics`（占用率与 `In use system memory` 显存） |
 | 磁盘 | 卷资源查询（总容量 / 可用容量） |
+| 磁盘读写（进程） | `proc_pid_rusage` 的 `ri_diskio_bytesread/written` 差分 |
 | 电池 / 功率 | `AppleSmartBattery` + AppleSMC（用户态读取，不需要 root） |
 | 温度 | AppleSMC 温度键，按机型探测可用的 CPU / GPU 键 |
 
@@ -123,7 +124,7 @@ Sources/VitalBar/
   StatusItemController.swift  状态项安装、面板/设置窗口管理
   MenuBarRenderer.swift   菜单栏图像合成（标签、数值、电池、网速）
   BatteryGlyph.swift      电池四态矢量字形
-  PopupView.swift         面板：指标行、功率分流、主要进程
+  PopupView.swift         面板：指标网格、功率分流、主要进程
   SettingsView.swift      设置页
   Prefs.swift             偏好定义与读写
   SamplerHub.swift        2 秒采样节拍与快照缓存
@@ -134,7 +135,7 @@ Sources/VitalBar/
   Theme.swift             颜色与排版令牌
   HUDComponents.swift     图标、电平条、分组标签等基础组件
   RenderDump.swift        离屏渲染（--dump-*）
-  Dbg.swift               可选调试日志
+  Dbg.swift               OSLog + 落盘双通道调试日志
 Assets/
   Icons/                  图标源矢量
   BatteryState/           电池字形生成器与绘制规范

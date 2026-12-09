@@ -7,6 +7,7 @@ struct Snapshot {
     var cpu: Double = 0
     var memory: Double = 0
     var gpu: Double?
+    var gpuVRAM: Double?
     var disk: Double?
     var up: Double = 0
     var down: Double = 0
@@ -59,6 +60,7 @@ final class SamplerHub {
         s.cpu = cpu.sample()
         s.memory = mem.sample()
         s.gpu = gpu.utilization()
+        s.gpuVRAM = gpu.vramBytes()
         s.disk = disk.usedPercent()
         let n = net.sample()
         s.up = n.up

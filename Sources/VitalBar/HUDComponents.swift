@@ -108,34 +108,55 @@ struct GlyphView: View {
 
 // MARK: - 电平条
 
-/// 20 段整数电平条：20 × 3 + 19 × 1 = 79 pt，全部整数，1× 屏上没有半像素缝。
+/// 分段整数电平条。段数/宽度/高度都由调用方定：
+/// 四行指标用 20 段 79 pt，2×2 网格卡用 24 段 168 pt、4 pt 细条。
+/// 每段等宽（含 1 pt 缝），全部整数，1× 屏上没有半像素缝。
 ///
 /// 三段颜色由 `thresholds` 推出的**段号**决定（60/85 → 12/17；磁盘 75/90 → 15/18），
-/// 不写死。零散地用 4 条 `Path` 各填一次，是 4 个绘制层，不是 80 个视图。
+/// 不写死。零散地用 4 条 `Path` 各填一次，是 4 个绘制层，不是 N 个视图。
 struct LevelBar: View {
     var percent: Double
     var kind: MetricKind
     var width: CGFloat = 79
     var height: CGFloat = 14
+    var segments: Int = 20
 
-    private let segments = 20
-    private let segW: CGFloat = 3
     private let gap: CGFloat = 1
 
+    private var segW: CGFloat {
+        // 每段等宽：(总宽 − (段数−1) 个缝) ÷ 段数。段数少时缝占的比例更高。
+        let n = CGFloat(max(segments, 1))
+        return (width - gap * (n - 1)) / n
+    }
+
     private var lit: Int {
-        min(segments, max(0, Int((percent / 5).rounded())))
+        let n = max(segments, 1)
+        return min(n, max(0, Int((percent / 100 * Double(n)).rounded())))
+    }
+
+    /// 阈值 → 段号（按当前段数折算），段号只向上取整：跨过阈值的那一段才亮告警色。
+    private var warnSegment: Int {
+        let t = kind.thresholds.warn
+        return min(segments, Int(ceil(t / 100 * Double(segments))))
+    }
+    private var alertSegment: Int {
+        let t = kind.thresholds.alert
+        return min(segments, Int(ceil(t / 100 * Double(segments))))
     }
 
     var body: some View {
-        let t = kind.thresholds
+        let n = max(segments, 1)
         var track = Path(), identity = Path(), warn = Path(), alert = Path()
-        let n = lit
-        for i in 0..<segments {
-            let r = CGRect(x: CGFloat(i) * (segW + gap), y: 0, width: segW, height: height)
-            let seg = Path(roundedRect: r, cornerRadius: 1)
-            if i >= n { track.addPath(seg) }
-            else if i >= t.alertSegment { alert.addPath(seg) }
-            else if i >= t.warnSegment { warn.addPath(seg) }
+        let litN = lit
+        let warnAt = warnSegment
+        let alertAt = alertSegment
+        let sw = segW
+        for i in 0..<n {
+            let r = CGRect(x: CGFloat(i) * (sw + gap), y: 0, width: sw, height: height)
+            let seg = Path(roundedRect: r, cornerRadius: height >= 8 ? 1 : 0.5)
+            if i >= litN { track.addPath(seg) }
+            else if i >= alertAt { alert.addPath(seg) }
+            else if i >= warnAt { warn.addPath(seg) }
             else { identity.addPath(seg) }
         }
         return ZStack(alignment: .topLeading) {
